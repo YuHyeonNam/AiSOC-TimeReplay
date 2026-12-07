@@ -1,4 +1,4 @@
-﻿$ErrorActionPreference = 'Stop'
+$ErrorActionPreference = 'Stop'
 $version = '0.40.19'
 $digest = '0114b9f103d783b96f14390cf7f11d0fa360040b3ee9941f370fdee503cca308'
 $model = 'llama3.2:3b-instruct-q4_K_M'
@@ -8,13 +8,57 @@ $library = Join-Path $runtime 'lib\ollama'
 $ollama = Join-Path $runtime 'ollama.exe'
 $endpoint = 'http://127.0.0.1:11435'
 $archive = Join-Path $root "ollama-v$version-win-x64.zip"
+$settingsPath = Join-Path $PSScriptRoot 'ollama-gpu.json'
+$appliedPath = Join-Path $root 'gpu-profile.applied'
+$hasSettings = Test-Path -LiteralPath $settingsPath -PathType Leaf
+$overrides = @{}
+$patterns = @{
+    OLLAMA_VULKAN = '^[01]$'
+    OLLAMA_IGPU_ENABLE = '^[01]$'
+    GGML_VK_VISIBLE_DEVICES = '^\d+(,\d+)*$'
+    VK_LOADER_LAYERS_DISABLE = '^~implicit~$'
+}
+if ($hasSettings) {
+    $json = Get-Content -LiteralPath $settingsPath -Raw | ConvertFrom-Json
+    if ($json -isnot [pscustomobject]) { throw 'Invalid GPU settings. Run Set-OllamaGpu.ps1 again.' }
+    foreach ($property in $json.PSObject.Properties) {
+        if (!$patterns.ContainsKey($property.Name) -or $property.Value -notmatch $patterns[$property.Name]) {
+            throw "Invalid GPU setting '$($property.Name)'. Run Set-OllamaGpu.ps1 again."
+        }
+        $overrides[$property.Name] = [string]$property.Value
+    }
+}
+$desired = if ($hasSettings) { (Get-FileHash -LiteralPath $settingsPath -Algorithm SHA256).Hash } else { 'inherit' }
+$applied = if (Test-Path -LiteralPath $appliedPath -PathType Leaf) { (Get-Content -LiteralPath $appliedPath -Raw).Trim() }
 $managed = @(Get-Process -Name ollama -ErrorAction SilentlyContinue | Where-Object { $_.Path -ieq $ollama })
 function Test-OllamaPortInUse {
     [bool]([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() |
         Where-Object Port -eq 11435 | Select-Object -First 1)
 }
+if ($managed -and ($applied -or $hasSettings) -and $applied -ne $desired) {
+    Write-Output 'GPU settings changed. Restarting the bundled Ollama server.'
+    foreach ($process in $managed) {
+        Stop-Process -InputObject $process -ErrorAction Stop
+        Wait-Process -InputObject $process -Timeout 10 -ErrorAction SilentlyContinue
+    }
+    $managed = @()
+    for ($attempt = 0; $attempt -lt 20 -and (Test-OllamaPortInUse); $attempt++) {
+        Start-Sleep -Milliseconds 250
+    }
+}
 if (-not $managed -and (Test-OllamaPortInUse)) {
     throw 'Port 11435 is in use by another process. Stop the previous AiSOC Ollama instance before starting this package.'
+}
+
+function Initialize-VulkanLibraries([string]$libraryPath) {
+    $target = Join-Path $libraryPath 'ggml-vulkan.dll'
+    if (Test-Path -LiteralPath $target -PathType Leaf) { return }
+    $source = Join-Path $libraryPath 'vulkan'
+    Get-ChildItem -LiteralPath $source -Filter '*.dll' -File |
+        ForEach-Object { Move-Item -LiteralPath $_.FullName -Destination $libraryPath -Force }
+    if (-not (Test-Path -LiteralPath $target -PathType Leaf)) {
+        throw "Failed to prepare Vulkan libraries in $libraryPath."
+    }
 }
 
 if (-not (Test-Path -LiteralPath $ollama -PathType Leaf)) {
@@ -33,16 +77,12 @@ if (-not (Test-Path -LiteralPath $ollama -PathType Leaf)) {
         throw "Ollama extraction failed. See $staging."
     }
     $gpuNames = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
-    if (($gpuNames -match 'Radeon') -and -not ($gpuNames -match 'NVIDIA')) {
-        $stagedLibrary = Join-Path $staging 'lib\ollama'
-        Get-ChildItem -LiteralPath (Join-Path $stagedLibrary 'vulkan') -Filter '*.dll' -File |
-            ForEach-Object { Move-Item -LiteralPath $_.FullName -Destination $stagedLibrary -Force }
-        if (-not (Test-Path -LiteralPath (Join-Path $stagedLibrary 'ggml-vulkan.dll') -PathType Leaf)) {
-            throw "Failed to prepare Vulkan libraries. See $staging."
-        }
+    if ($overrides['OLLAMA_VULKAN'] -eq '1' -or (($gpuNames -match 'Radeon') -and -not ($gpuNames -match 'NVIDIA'))) {
+        Initialize-VulkanLibraries (Join-Path $staging 'lib\ollama')
     }
     [IO.Directory]::Move($staging, $runtime)
 }
+if ($overrides['OLLAMA_VULKAN'] -eq '1') { Initialize-VulkanLibraries $library }
 
 $modelDir = Join-Path $root 'models'
 if (-not (Test-Path -LiteralPath $modelDir)) {
@@ -61,6 +101,9 @@ $ollamaEnvironment = @{
     USERPROFILE = $profile
     OLLAMA_HOST = '127.0.0.1:11435'
     OLLAMA_MODELS = Join-Path $root 'models'
+}
+if ($hasSettings) {
+    foreach ($name in $patterns.Keys) { $ollamaEnvironment[$name] = $overrides[$name] }
 }
 $previousEnvironment = @{}
 foreach ($name in $ollamaEnvironment.Keys) {
@@ -103,6 +146,7 @@ try {
     }
     $gpuMiB = [Math]::Round([int64]$active.size_vram / 1MB)
     Write-Output "GPU inference verified ($gpuMiB MiB loaded on GPU)."
+    Set-Content -LiteralPath $appliedPath -Value $desired -Encoding ascii
     & $ollama ps
 } catch {
     if ($newProcess -and -not $newProcess.HasExited) { Stop-Process -Id $newProcess.Id -ErrorAction SilentlyContinue }
