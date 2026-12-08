@@ -12,6 +12,7 @@
 | 05 | 기존 개발 환경의 탐지·수집 Compose 오버레이 |
 | 06 | Agents의 Hunt 조회 및 백엔드 연결 |
 | 07 | 재생 로그의 Syslog·LEEF 증적 매핑 |
+| 08 | 재생된 Wazuh의 cron·PHP 정리 감사 기록 자동 경보 제외 |
 
 ## 실행
 
@@ -28,7 +29,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Deploy-Windows.ps1 -Ba
 05번 패치는 개발용 바인드 마운트 설정이다. 최종 배포는 입력 TAR의 이미지 기반 탐지 오버레이를 유지한다.
 이 절차의 재현 단위는 **원본 파일 스냅샷 + 패치 + 검증된 입력 TAR**다.
 
-배포 스크립트는 작업 폴더에서 패치를 적용하고 API·Agents·Ingest·Web 이미지를 빌드한다.
+배포 스크립트는 작업 폴더에서 패치를 적용하고 API·Agents·Ingest·Fusion·Web 이미지를 빌드한다.
 이후 Compose 태그, 이미지 목록과 SHA-256을 갱신하고, 최초 및 반복 설치 구성 검증을 거쳐 최종 TAR를 생성한다.
 실행 로그와 실패 시 진단에 사용할 작업 폴더는 출력 폴더의 `aisoc-stage-*`에 남는다.
 출력 디렉터리에는 기존 최종 TAR와 겹치지 않는 경로를 사용한다.

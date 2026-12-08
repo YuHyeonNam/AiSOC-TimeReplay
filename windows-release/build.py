@@ -30,8 +30,11 @@ MODULES = {
         "services/ingest/internal/normalizer/templates/syslog.yaml": "/app/templates/syslog.yaml",
         "services/ingest/internal/normalizer/templates/leef-syslog.yaml": "/app/templates/leef-syslog.yaml",
     },
+    "fusion": {
+        "services/fusion/app/services/promoter.py": "/app/app/services/promoter.py",
+    },
 }
-SERVICES = ("api", "agents", "ingest-worker", "web")
+SERVICES = ("api", "agents", "ingest-worker", "fusion", "web")
 
 
 def run(*args, capture=False):

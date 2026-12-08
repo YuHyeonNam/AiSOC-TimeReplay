@@ -1,0 +1,64 @@
+diff --git a/services/fusion/app/services/promoter.py b/services/fusion/app/services/promoter.py
+--- a/services/fusion/app/services/promoter.py
++++ b/services/fusion/app/services/promoter.py
+@@ -36,6 +36,7 @@
+ from __future__ import annotations
+ 
+ import os
++import re
+ import time
+ import uuid
+ from dataclasses import dataclass, field
+@@ -193,8 +194,52 @@
+     return None
+ 
+ 
++_REPLAY_MAINTENANCE_COMMANDS = frozenset({
++    'cd / && run-parts --report /etc/cron.hourly',
++    '[ -x /usr/lib/php/sessionclean ] && if [ ! -d /run/systemd/system ]; then /usr/lib/php/sessionclean; fi',
++})
++_REPLAY_EXECVE = re.compile(
++    r' type=EXECVE msg=audit\(([^)]+)\): argc=3 a0="/bin/sh" a1="-c" '
++    r'a2=(?:"([^"\r\n]*)"|([0-9a-fA-F]+))(?=\s|$)'
++)
++
++
++def _is_replay_wazuh_maintenance(ocsf: dict[str, Any]) -> bool:
++    # Only this replayed Wazuh rule is eligible. Keep live findings and other audit commands.
++    if (
++        ocsf.get("source_type") != "leef-syslog"
++        or _get_nested(ocsf, "metadata", "product", "name") != "Wazuh"
++        or _get_nested(ocsf, "metadata", "product", "vendor_name") != "Wazuh"
++        or ocsf.get("class_uid") != 2001
++        or ocsf.get("severity_id") != 3
++    ):
++        return False
++    raw = decode_raw_data(ocsf)
++    if not raw or raw.get("log_format") != "wazuh" or raw.get("rule_id") != "100110" or raw.get("rule_level") != 8:
++        return False
++    if not isinstance(raw.get("replay_session"), str) or not raw["replay_session"].startswith("replay-"):
++        return False
++    message = _get_nested(raw, "parsed", "full_log")
++    if not isinstance(message, str):
++        return False
++    header = re.match(r"^type=SYSCALL msg=audit\(([^)]+)\): ", message)
++    syscall = message.split(" type=", 1)[0]
++    if not header or not all(value in syscall for value in (' auid=0 ', ' tty=(none) ', ' exe="/usr/bin/dash" ')):
++        return False
++    args = _REPLAY_EXECVE.search(message)
++    if not args or args[1] != header[1]:
++        return False
++    try:
++        command = args[2] if args[2] is not None else bytes.fromhex(args[3]).decode("ascii")
++    except (ValueError, UnicodeDecodeError):
++        return False
++    return command.strip() in _REPLAY_MAINTENANCE_COMMANDS
++
++
+ def should_promote(ocsf: dict[str, Any]) -> bool:
+     """Deterministic promotion decision — see module docstring for policy."""
++    if _is_replay_wazuh_maintenance(ocsf):
++        return False
+     class_uid = ocsf.get("class_uid")
+     if isinstance(class_uid, int) and class_uid // 1000 == _FINDINGS_CATEGORY:
+         return True
