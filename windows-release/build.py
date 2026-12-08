@@ -21,9 +21,17 @@ MODULES = {
         "scripts/gate_toolkit.py": "/work/scripts/gate_toolkit.py",
         ".env.example": "/work/.env.example",
     },
-    "agents": {"services/agents/app/api/copilot.py": "/app/app/api/copilot.py"},
+    "agents": {
+        "services/agents/app/api/copilot.py": "/app/app/api/copilot.py",
+        "services/agents/app/api/hunt_search.py": "/app/app/api/hunt_search.py",
+        "services/agents/app/hunt/lake_source.py": "/app/app/hunt/lake_source.py",
+    },
+    "ingest-worker": {
+        "services/ingest/internal/normalizer/templates/syslog.yaml": "/app/templates/syslog.yaml",
+        "services/ingest/internal/normalizer/templates/leef-syslog.yaml": "/app/templates/leef-syslog.yaml",
+    },
 }
-IMAGE_REPOS = {"api": "api", "agents": "agents", "web": "web"}
+SERVICES = ("api", "agents", "ingest-worker", "web")
 
 
 def run(*args, capture=False):
@@ -76,7 +84,8 @@ def build_service(service, source, stage, old, new):
         lines.append("RUN AISOC_REPO_ROOT=/work python /work/scripts/ensure_env.py "
                      "--env /tmp/build-check.env && rm /tmp/build-check.env")
     python_files = [target for target in MODULES[service].values() if target.endswith(".py")]
-    lines.append("RUN python -m py_compile " + " ".join(python_files))
+    if python_files:
+        lines.append("RUN python -m py_compile " + " ".join(python_files))
     (context / "Dockerfile").write_text("\n".join(lines) + "\n", encoding="ascii")
     run("docker", "build", "-t", new, context)
     for relative, target in MODULES[service].items():
@@ -111,15 +120,15 @@ def assemble(archive, source, stage, output):
     compose = bin_dir / "AiSOC/infra/compose/docker-compose.detection-content.yml"
     startup = bin_dir / "Start-Windows.ps1"
     files = {path: path.read_bytes() for path in (compose, startup)}
-    for service, repo in IMAGE_REPOS.items():
-        entries = [row for row in inventory if row["image"].startswith(f"aisoc-local/{repo}:")]
+    for service in SERVICES:
+        entries = [row for row in inventory if row["image"].startswith(f"aisoc-local/{service}:")]
         if len(entries) != 1:
             raise RuntimeError(f"Expected a single deployment image for {service}")
         entry = entries[0]
         old = entry["image"]
         if old.encode() not in files[compose]:
             raise RuntimeError(f"Compose is missing {old}")
-        new = f"aisoc-local/{repo}:v22.2.0-release-{stage.name.split('-')[-1]}"
+        new = f"aisoc-local/{service}:v22.2.0-release-{stage.name.split('-')[-1]}"
         build_service(service, source, stage, old, new)
         entry.update(image=new, id=image_id(new))
         for path, content in files.items():

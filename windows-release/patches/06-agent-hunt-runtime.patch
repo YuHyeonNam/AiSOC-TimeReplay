@@ -1,0 +1,109 @@
+diff --git a/services/agents/app/api/hunt_search.py b/services/agents/app/api/hunt_search.py
+--- a/services/agents/app/api/hunt_search.py
++++ b/services/agents/app/api/hunt_search.py
+@@ -21,6 +21,7 @@
+ from datetime import UTC, datetime
+ from typing import Any, Literal
+ 
++import re
+ import structlog
+ from fastapi import APIRouter, Depends, HTTPException
+ from pydantic import BaseModel
+@@ -51,6 +52,8 @@
+     query: str
+     language: str = "lucene"  # lucene | eql | sigma | spl
+     timeRange: str | None = "24h"
++    startTime: datetime | None = None
++    endTime: datetime | None = None
+     indices: list[str] | None = None
+     limit: int = 100
+ 
+@@ -175,7 +178,7 @@
+     }
+ 
+ 
+-async def _search_lake(tenant_ref: str, term: str, *, hours: int, limit: int) -> LakeAnswer:
++async def _search_lake(tenant_ref: str, term: str, *, hours: int, limit: int, **filters: Any) -> LakeAnswer:
+     """Run the search against this tenant's lake, or say why it could not.
+ 
+     The read is synchronous (``clickhouse-driver`` has no async client) and
+@@ -193,7 +196,7 @@
+         return LakeAnswer(available=False, reason=f"the lake reader is not available in this image ({exc})", hits=[])
+ 
+     try:
+-        rows = await asyncio.to_thread(search_events, tenant_ref, term, hours=hours, cap=limit)
++        rows = await asyncio.to_thread(search_events, tenant_ref, term, hours=hours, cap=limit, **filters)
+     except Exception as exc:  # noqa: BLE001 - any lake failure is reported, never swallowed into an empty page
+         detail = str(exc)[:200].replace("\r", "").replace("\n", " ")
+         logger.warning("hunt.search.lake_unavailable", error=detail)
+@@ -240,8 +243,23 @@
+     term = query.query.strip()
+     hours = _window_hours(query.timeRange)
+ 
++    filters = {}
++    if query.startTime and query.endTime:
++        if any(v.tzinfo is None for v in (query.startTime, query.endTime)) or query.startTime >= query.endTime:
++            raise HTTPException(422, "Invalid time range")
++        filters["bounds"] = (query.startTime, query.endTime)
++    if query.language.lower() in ("lucene", "kql") and re.match(r"(?i)^user_agent(?:\.keyword|\.original)?\s*:", term):
++        clause = re.fullmatch(r'user_agent(?:\.keyword|\.original)?\s*:\s*(?:"([^"]{1,512})"|([\w.*?/-]{1,512}))', term.translate(str.maketrans('“”','""')), re.I)
++        if not clause:
++            raise HTTPException(422, "Enter a single User-Agent value or wildcard pattern.")
++        value = clause[1] or clause[2]
++        if clause[2] and ("*" in value or "?" in value):
++            pattern = "".join(".*" if c == "*" else "." if c == "?" else re.escape(c) for c in value)
++            filters["agent_filter"] = ("glob", "(?i)^" + pattern + "$")
++        else:
++            filters["agent_filter"] = ("exact", value)
+     start = time.monotonic()
+-    answer = await _search_lake(tenant_ref, term, hours=hours, limit=max(1, min(query.limit, 500)))
++    answer = await _search_lake(tenant_ref, term, hours=hours, limit=max(1, min(query.limit, 500)), **filters)
+ 
+     if not answer.available:
+         # No query ran. No latency, no hits, and a reason that does not send
+@@ -257,7 +275,9 @@
+ 
+     took_ms = int((time.monotonic() - start) * 1000)
+     notice: str | None = None
+-    if query.language and query.language.lower() != "lucene":
++    if "agent_filter" in filters:
++        notice = "Matched the User-Agent field in recorded events."
++    elif query.language and query.language.lower() != "lucene":
+         notice = (
+             f"Matched {term!r} as free text against your recorded events. "
+             f"{query.language.upper()} is not executed by this endpoint, so a structured query was "
+diff --git a/services/agents/app/hunt/lake_source.py b/services/agents/app/hunt/lake_source.py
+--- a/services/agents/app/hunt/lake_source.py
++++ b/services/agents/app/hunt/lake_source.py
+@@ -170,6 +170,8 @@
+     *,
+     hours: int = DEFAULT_LOOKBACK_HOURS,
+     cap: int = DEFAULT_SEARCH_CAP,
++    agent_filter: tuple[str, str] | None = None,
++    bounds: tuple | None = None,
+ ) -> list[dict[str, Any]]:
+     """This tenant's events from the last ``hours`` matching ``term``.
+ 
+@@ -184,11 +186,17 @@
+     from "nothing matched". Those two must never render as the same screen.
+     """
+     client = _client()
+-    rows = client.execute(
+-        _SEARCH_QUERY,
+-        {"tenant_id": tenant_ref, "term": term.strip(), "hours": int(hours), "cap": int(cap)},
+-        with_column_types=False,
+-    )
++    sql = _SEARCH_QUERY
++    params = {"tenant_id": tenant_ref, "term": term.strip(), "hours": int(hours), "cap": int(cap)}
++    if agent_filter:
++        mode, params["agent"] = agent_filter
++        field = "JSONExtractString(raw_payload, 'user_agent')"
++        predicate = {"exact": f"{field} = %(agent)s", "glob": f"match({field}, %(agent)s)"}[mode]
++        sql = sql[:sql.index("  AND (")] + "  AND " + predicate + "\n" + sql[sql.index("ORDER BY"):]
++    if bounds:
++        sql = sql.replace("event_time >= now() - INTERVAL %(hours)s HOUR", "event_time >= %(start)s AND event_time <= %(end)s")
++        params["start"], params["end"] = bounds
++    rows = client.execute(sql, params, with_column_types=False)
+     return _flatten(rows, tenant_ref=tenant_ref, hours=hours)
+ 
+ 
