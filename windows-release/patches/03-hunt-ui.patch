@@ -1,0 +1,443 @@
+diff --git a/apps/web/src/components/hunt/HuntHonesty.test.tsx b/apps/web/src/components/hunt/HuntHonesty.test.tsx
+index 1a10397..05781b3 100644
+--- a/apps/web/src/components/hunt/HuntHonesty.test.tsx
++++ b/apps/web/src/components/hunt/HuntHonesty.test.tsx
+@@ -57,7 +57,7 @@ const savedHuntsApi = vi.hoisted(() => ({
+   remove: vi.fn(),
+ }));
+ 
+-const nlQueryApi = vi.hoisted(() => ({ translate: vi.fn() }));
++const nlQueryApi = vi.hoisted(() => ({ execute: vi.fn() }));
+ 
+ // The real module is kept behind the stubbed clients so `normalizeHuntResponse`
+ // below is the one the console actually runs. A double that answers in a shape
+@@ -74,8 +74,8 @@ vi.mock('@/lib/api', async (importOriginal) => ({
+ // Monaco is loaded through `next/dynamic` and needs a real browser.
+ vi.mock('next/dynamic', () => ({
+   __esModule: true,
+-  default: () => function EditorStub() {
+-    return null;
++  default: () => function EditorStub({ value }: { value: string }) {
++    return <pre data-testid="hunt-editor">{value}</pre>;
+   },
+ }));
+ 
+@@ -110,11 +110,8 @@ function expectNoFabrication(names: string[]) {
+   }
+ }
+ 
+-/** Clicking an example pill translates the question and runs the hunt. */
+ function runAHunt() {
+-  return userEvent.click(
+-    screen.getByRole('button', { name: /Did we get any new attacks from Iran\?/i }),
+-  );
++  return userEvent.click(screen.getByRole('button', { name: /Run hunt/i }));
+ }
+ 
+ beforeEach(() => {
+@@ -123,10 +120,7 @@ beforeEach(() => {
+   huntApi.listSaved.mockReset();
+   huntApi.search.mockReset();
+   savedHuntsApi.list.mockReset().mockResolvedValue([]);
+-  nlQueryApi.translate.mockReset().mockResolvedValue({
+-    esql: 'FROM events | LIMIT 10',
+-    explanation: 'Filters events by source geography.',
+-  });
++  nlQueryApi.execute.mockReset();
+   __setDemoModeForTests(false);
+ });
+ 
+@@ -135,6 +129,50 @@ afterEach(() => {
+   __setDemoModeForTests(null);
+ });
+ 
++it('runs and reruns a natural-language hunt without passing translated SQL as a text term', async () => {
++  const question = 'show me all wpscan logs in the last 7 days';
++  nlQueryApi.execute.mockResolvedValue({
++    executed_against: 'lake',
++    executed_query: 'SELECT * FROM raw_events',
++    executed_query_language: 'sql',
++    dialects: {
++      kql: 'Logs | where message contains "wpscan"',
++      lucene: 'message:*wpscan*',
++      esql: 'FROM logs-* | WHERE message LIKE "*wpscan*"',
++    },
++    unsupported_filters: [],
++    explanation: 'Searches the event lake.',
++    result: {
++      columns: ['event_time', 'connector_type', 'message'],
++      rows: [['2026-11-18T07:15:46Z', 'Syslog', 'WPScan']],
++      total_rows: 1,
++      took_ms: 3,
++    },
++  });
++  render(<HuntView />);
++  const input = screen.getByRole('textbox');
++  await userEvent.type(input, `${question}{Enter}`);
++  await screen.findByText(/1 hits?/i);
++  expect(nlQueryApi.execute).toHaveBeenCalledWith({ question, time_range_hours: 24, max_rows: 200, hunt_dialects: true });
++  expect(screen.getByTestId('hunt-editor')).toHaveTextContent('Logs | where message contains "wpscan"');
++  for (const [name, code] of [['Lucene', 'message:*wpscan*'], ['SQL', 'SELECT * FROM raw_events'], ['ES|QL', 'FROM logs-*']]) {
++    await userEvent.click(screen.getByRole('button', { name, exact: true }));
++    expect(screen.getByTestId('hunt-editor')).toHaveTextContent(code);
++  }
++  await runAHunt();
++  await waitFor(() => expect(nlQueryApi.execute).toHaveBeenCalledTimes(2));
++  expect(huntApi.search).not.toHaveBeenCalled();
++});
++
++it('shows a natural-language execution failure instead of a zero-hit result', async () => {
++  nlQueryApi.execute.mockResolvedValue({ result: null, execution_error: 'The event lake did not respond.' });
++  render(<HuntView />);
++  await userEvent.type(screen.getByRole('textbox'), 'show me all wpscan logs{Enter}');
++  await screen.findByText(/event lake did not respond/i);
++  expect(screen.queryByText(/No matches in the selected window/i)).not.toBeInTheDocument();
++  expect(huntApi.search).not.toHaveBeenCalled();
++});
++
+ describe('a failed saved-search load does not invent saved hunts', () => {
+   it('shows the error rather than three hunts nobody saved', () => {
+     swrErrors.set(SAVED_SEARCHES_KEY, new Error('502 Bad Gateway'));
+diff --git a/apps/web/src/components/hunt/HuntView.tsx b/apps/web/src/components/hunt/HuntView.tsx
+index aaa77c6..bcd625e 100644
+--- a/apps/web/src/components/hunt/HuntView.tsx
++++ b/apps/web/src/components/hunt/HuntView.tsx
+@@ -10,8 +10,7 @@
+  *   1. **NL hero** (visible on first load when no NL query has been
+  *      issued and no saved hunt is selected): tagline + 3 example-query
+  *      pills + a free-form NL input. Clicking a pill or submitting the
+- *      input calls /api/v1/nl-query/translate, populates the editor with
+- *      the generated ES|QL, and runs the hunt automatically.
++ *      input executes the question and displays the query that ran.
+  *
+  *   2. **SIEM analyst mode**: Monaco editor with KQL / Lucene / SQL /
+  *      ES|QL tabs, time-range picker, results table with severity
+@@ -260,7 +259,7 @@ function NLHero({ value, onChange, onSubmit, pending }: NLHeroProps) {
+         Hunt at the speed of thought.
+       </h1>
+       <p className="mt-1.5 max-w-2xl text-sm text-slate-300">
+-        Ask in plain English and we&apos;ll translate it to ES|QL, KQL, and SPL.
++        Ask in plain English and inspect the KQL, Lucene, SQL, and ES|QL translations.
+         Save the questions that matter, schedule the ones that should run themselves.
+       </p>
+ 
+@@ -566,7 +565,7 @@ function ResultRow({ result }: { result: HuntResult }) {
+         <div className="min-w-0 flex-1">
+           <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-400">
+             <span className="font-mono text-slate-300" suppressHydrationWarning>
+-              {format(new Date(result.timestamp), 'MMM dd HH:mm:ss')}
++              {Number.isNaN(Date.parse(result.timestamp)) ? '—' : format(new Date(result.timestamp), 'MMM dd HH:mm:ss')}
+             </span>
+             <span className="text-slate-600">·</span>
+             <span className="rounded bg-slate-800/60 px-1.5 py-0.5 text-[10px] text-slate-400">
+@@ -668,6 +667,12 @@ export function HuntView() {
+    *  edited or the original question they asked. */
+   const [nlSubmittedQuery, setNlSubmittedQuery] = useState<string | null>(null);
+   const [nlExplanation, setNlExplanation] = useState<string | null>(null);
++  const [executedQuestion, setExecutedQuestion] = useState<{
++    question: string;
++    dialects: Partial<Record<Lang, string>>;
++    actualLanguage?: Lang;
++    params?: Record<string, unknown>;
++  } | null>(null);
+   const [nlPending, setNlPending] = useState(false);
+   /** Hides the hero block once the user has either issued an NL query
+    *  or selected a saved hunt; click "Ask another question" to bring it
+@@ -710,88 +715,26 @@ export function HuntView() {
+     }
+   }, [language]); // eslint-disable-line react-hooks/exhaustive-deps
+ 
+-  /**
+-   * Translate an NL question via /api/v1/nl-query/translate, populate
+-   * the editor with the ES|QL translation, and immediately invoke the
+-   * hunt runner. Any failure surfaces as a toast and falls back to the
+-   * legacy demo-data path so the UI never strands the user with a blank
+-   * screen — the goal of the /hunt page is "ask a question, see
+-   * something" within 5 seconds, even when the backend can't actually
+-   * answer.
+-   */
+   const submitNLQuery = async (question: string) => {
+     const cleaned = question.trim();
+     if (!cleaned) return;
+ 
+     setNlInput(cleaned);
++    setNlSubmittedQuery(cleaned);
++    setNlExplanation(null);
+     setNlPending(true);
+     setHeroDismissed(true);
+     setActiveSavedId(null);
+     setActiveSavedHuntId(null);
+-    setRunError(null);
+-
+-    let translatedEsql = '';
+-    let explanation = '';
+     try {
+-      const t = await nlQueryApi.translate({ question: cleaned });
+-      translatedEsql = t.esql || '';
+-      explanation = t.explanation || '';
+-      setLanguage('esql');
+-      setQuery(translatedEsql || `// Could not translate: ${cleaned}`);
+-      lastStarter.current = ''; // user-controlled now
+-      setNlSubmittedQuery(cleaned);
+-      setNlExplanation(explanation || null);
+-    } catch (err) {
+-      // The translator could not turn this into a query. Ask the hunting
+-      // agent to plan one instead, rather than leaving the analyst with a
+-      // toast and an empty editor.
+-      //
+-      // This is also what takes `services/agents/app/hunt/agent.py` off
+-      // the unreachable list on the console side: its only importer
+-      // repo-wide used to be its own test.
+-      console.error('NL translate failed', err);
+-      setNlSubmittedQuery(cleaned);
+-      setNlExplanation(null);
+-      try {
+-        const hunted = await huntApi.runAgentHunt(cleaned);
+-        if (!hunted.checked) {
+-          // `checked: false` is not "found nothing". Say which it was.
+-          toast.error(
+-            hunted.unavailable_reason ??
+-              'The hunt could not run, so this is not a result about your estate.',
+-          );
+-        } else {
+-          setNlExplanation(
+-            hunted.matches.length > 0
+-              ? `The agent planned and ran this hunt: ${hunted.matches.length} match(es).`
+-              : 'The agent ran this hunt and nothing matched. That is a result.',
+-          );
+-          if (hunted.refusals.length > 0) {
+-            // Shown rather than swallowed: a plan the validator would not
+-            // run is information, and the model never writes a query
+-            // directly — it picks from a vocabulary.
+-            toast(`The planner declined ${hunted.refusals.length} plan(s). See the console log.`);
+-            console.info('hunt.refusals', hunted.refusals);
+-          }
+-        }
+-      } catch (agentErr) {
+-        console.error('agent hunt failed', agentErr);
+-        toast.error('Could not translate the question, and the hunting agent is unavailable.');
+-      }
++      await runHunt({ questionOverride: cleaned });
+     } finally {
+       setNlPending(false);
+     }
+-
+-    // Run the hunt regardless of translate outcome: the editor holds
+-    // whatever the translator managed, and a failed run reports itself.
+-    void runHunt({
+-      languageOverride: 'esql',
+-      queryOverride: translatedEsql || query,
+-    });
+   };
+ 
+   const runHunt = async (
+-    overrides?: { languageOverride?: Lang; queryOverride?: string },
++    overrides?: { questionOverride?: string },
+   ) => {
+     setRunning(true);
+     setResults(null);
+@@ -803,13 +746,54 @@ export function HuntView() {
+       ? new Date(endTime.getTime() - presetCfg.ms)
+       : undefined;
+ 
+-    const lang = overrides?.languageOverride ?? language;
+-    const q = overrides?.queryOverride ?? query;
++    const question = overrides?.questionOverride;
++    const q = question ?? query;
+ 
+     try {
++      if (question) {
++        const minutes = (presetCfg?.ms ?? 24 * 60 * 60 * 1000) / 60000;
++        const range = minutes < 60 ? { time_range_minutes: minutes } : { time_range_hours: minutes / 60 };
++        const response = await nlQueryApi.execute({ question, ...range, max_rows: 200, hunt_dialects: true });
++        const executed = response.executed_query ?? '';
++        const actualLanguage = response.executed_query_language ?? undefined;
++        const dialects: Partial<Record<Lang, string>> = {
++          esql: response.esql,
++          kql: response.kql,
++          ...response.dialects,
++          ...(actualLanguage && executed ? { [actualLanguage]: executed } : {}),
++        };
++        const editorLanguage = dialects[language] ? language : actualLanguage ?? language;
++        setLanguage(editorLanguage);
++        setQuery(dialects[editorLanguage] ?? '');
++        lastStarter.current = '';
++        setExecutedQuestion({ question, dialects, actualLanguage, params: response.executed_query_params });
++        setNlExplanation(response.explanation || null);
++        if (response.execution_error || !response.result || !response.executed_against) {
++          throw new Error(response.execution_error || 'The question could not be executed.');
++        }
++        const { columns, rows, total_rows, took_ms } = response.result;
++        const hits: HuntResult[] = rows.map((record, index) => {
++          const fields = Object.fromEntries(columns.map((column, i) => [column, record[i]]));
++          const timestamp = fields.event_time ?? fields['@timestamp'];
++          return {
++            id: `nl-${index}`,
++            timestamp: typeof timestamp === 'string' ? timestamp : '',
++            source: String(fields.connector_type ?? (response.executed_against === 'lake' ? 'AiSOC event lake' : 'Elasticsearch')),
++            eventType: null,
++            fields,
++            highlights: [],
++          };
++        });
++        const notice = response.unsupported_filters.length
++          ? `The event lake could not apply these filters: ${response.unsupported_filters.join(', ')}.` : null;
++        setResults({ query: executed, total: total_rows, tookMs: took_ms ?? null, hits, source: 'live', notice });
++        setResultSource('live');
++        setSampleNotice(notice);
++        return;
++      }
+       const res = await huntApi.search({
+         query: q,
+-        language: lang,
++        language,
+         startTime: startTime?.toISOString(),
+         endTime: endTime.toISOString(),
+         limit: 200,
+@@ -856,7 +840,7 @@ export function HuntView() {
+       // latency for a query that never ran, rendered in the same line as a
+       // real measurement.
+       setResults(null);
+-      setResultSource('live');
++      setResultSource(question ? 'unavailable' : 'live');
+       setSampleNotice(null);
+       toast.error('Hunt failed — no results to show');
+     } finally {
+@@ -864,7 +848,13 @@ export function HuntView() {
+     }
+   };
+ 
+-  const handleRun = () => void runHunt();
++  const handleRun = () => {
++    if (executedQuestion && (executedQuestion.dialects[language] ?? '') === query) {
++      void runHunt({ questionOverride: executedQuestion.question });
++    } else {
++      void runHunt();
++    }
++  };
+ 
+   const handleSaveSearch = async () => {
+     const name = window.prompt('Name this search:');
+@@ -931,6 +921,9 @@ export function HuntView() {
+     setHeroDismissed(true);
+     setLanguage((s.language as Lang) ?? 'kql');
+     setQuery(s.query);
++    setExecutedQuestion(null);
++    setNlSubmittedQuery(null);
++    setNlExplanation(null);
+     lastStarter.current = ''; // user-controlled now
+     // Re-running is opt-in for raw saved searches (matches the
+     // pre-T3.4 behavior); only NL hunts auto-run on select.
+@@ -943,26 +936,13 @@ export function HuntView() {
+     setNlSubmittedQuery(h.nl_query);
+     setNlInput(h.nl_query);
+ 
+-    // Optimistically populate the editor with the snapshot translation
+-    // — gives the user something to read instantly while we re-run.
+-    setLanguage('esql');
+-    setQuery(h.translated_query.esql || `// ${h.nl_query}`);
+-    setNlExplanation(h.translated_query.explanation || null);
+-    lastStarter.current = '';
+-
++    await runHunt({ questionOverride: h.nl_query });
+     try {
+-      const refreshed = await savedHuntsApi.run(h.id);
+-      setQuery(refreshed.translated_query.esql || query);
+-      setNlExplanation(refreshed.translated_query.explanation || null);
++      await savedHuntsApi.run(h.id);
+       void savedHuntsState.mutate();
+     } catch (err) {
+-      console.error('Saved hunt re-run failed', err);
+-      // Don't block — fall through to the executor with the snapshot.
++      console.error('Could not update the saved hunt run time', err);
+     }
+-    void runHunt({
+-      languageOverride: 'esql',
+-      queryOverride: h.translated_query.esql || query,
+-    });
+   };
+ 
+   const handleDeleteSavedHunt = async (h: SavedHunt) => {
+@@ -1079,6 +1059,9 @@ export function HuntView() {
+                   setActiveSavedId(null);
+                   setActiveSavedHuntId(null);
+                   setHeroDismissed(true);
++                  setExecutedQuestion(null);
++                  setNlSubmittedQuery(null);
++                  setNlExplanation(null);
+                   setQuery(STARTERS[language]);
+                   lastStarter.current = STARTERS[language];
+                 }}
+@@ -1118,7 +1101,11 @@ export function HuntView() {
+                 {LANGS.map((l) => (
+                   <button
+                     key={l.id}
+-                    onClick={() => setLanguage(l.id)}
++                    onClick={() => {
++                      setLanguage(l.id);
++                      if (executedQuestion) setQuery(executedQuestion.dialects[l.id] ?? '');
++                    }}
++                    disabled={running}
+                     className={clsx(
+                       'rounded-md px-2.5 py-1 text-xs font-medium transition-colors',
+                       language === l.id
+@@ -1185,11 +1172,37 @@ export function HuntView() {
+             </div>
+ 
+             <div className="bg-[#0d1117]">
++              {executedQuestion && (
++                <p className="px-3 py-2 text-xs text-slate-400">
++                  {executedQuestion.dialects[language]
++                    ? language === executedQuestion.actualLanguage
++                      ? 'Query sent to the data store.'
++                      : language === 'lucene' ? 'Translated filters. Lucene displays filters only.'
++                        : 'Translated query.'
++                    : 'No translation is available for this language.'}
++                  {executedQuestion.actualLanguage && language !== executedQuestion.actualLanguage
++                    ? ` Results below use ${LANGS.find((item) => item.id === executedQuestion.actualLanguage)?.label}.` : ''}
++                </p>
++              )}
++              {language === 'sql' && executedQuestion?.actualLanguage === 'sql' && executedQuestion.params && (
++                <details className="px-3 pb-2 text-xs text-slate-400">
++                  <summary>SQL parameters</summary>
++                  <pre className="overflow-x-auto whitespace-pre-wrap">{JSON.stringify(executedQuestion.params, null, 2)}</pre>
++                </details>
++              )}
+               <MonacoEditor
+                 height="280px"
+                 language={LANGS.find((l) => l.id === language)?.monaco ?? 'plaintext'}
+                 value={query}
+-                onChange={(v) => setQuery(v ?? '')}
++                onChange={(v) => {
++                  const text = v ?? '';
++                  setQuery(text);
++                  if (executedQuestion && text !== (executedQuestion.dialects[language] ?? '')) {
++                    setExecutedQuestion(null);
++                    setNlSubmittedQuery(null);
++                    setNlExplanation(null);
++                  }
++                }}
+                 onMount={(editor) => {
+                   editorRef.current = editor;
+                 }}
+diff --git a/apps/web/src/lib/api.ts b/apps/web/src/lib/api.ts
+index e20190c..76ff579 100644
+--- a/apps/web/src/lib/api.ts
++++ b/apps/web/src/lib/api.ts
+@@ -4828,6 +4828,7 @@ export interface NlQueryResult {
+ }
+ 
+ export interface NlQueryExecuteResponse extends NlQueryTranslateResponse {
++  dialects?: Partial<Record<"kql" | "lucene" | "sql" | "esql", string>>;
+   result: NlQueryResult | null;
+   execution_error: string | null;
+   /**
+@@ -4870,7 +4871,7 @@ export const nlQueryApi = {
+    * explorer used to call it and then post the ES|QL to the lake's SQL
+    * endpoint, which are different languages.
+    */
+-  execute: (data: NlQueryTranslateRequest & { max_rows?: number }) =>
++  execute: (data: NlQueryTranslateRequest & { max_rows?: number; time_range_minutes?: number; hunt_dialects?: boolean }) =>
+     request<NlQueryExecuteResponse>("/api/v1/nl-query/execute", {
+       method: "POST",
+       body: JSON.stringify(data),

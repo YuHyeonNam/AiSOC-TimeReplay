@@ -1,0 +1,37 @@
+diff --git a/infra/compose/docker-compose.detection-content.yml b/infra/compose/docker-compose.detection-content.yml
+new file mode 100644
+index 0000000..69051bc
+--- /dev/null
++++ b/infra/compose/docker-compose.detection-content.yml
+@@ -0,0 +1,31 @@
++services:
++  ingest-worker:
++    volumes:
++      - type: bind
++        source: ../AiSOC-runtime/inbox-mapping/syslog.yaml
++        target: /app/templates/syslog.yaml
++        read_only: true
++        bind:
++          create_host_path: false
++      - type: bind
++        source: ../AiSOC-runtime/inbox-mapping/leef-syslog.yaml
++        target: /app/templates/leef-syslog.yaml
++        read_only: true
++        bind:
++          create_host_path: false
++  api:
++    volumes:
++      - type: bind
++        source: ../AiSOC-runtime/explore/nl_query.py
++        target: /app/app/api/v1/endpoints/nl_query.py
++        read_only: true
++        bind:
++          create_host_path: false
++  fusion:
++    volumes:
++      - type: bind
++        source: ../AiSOC-runtime/detection-content/detection_ruleset_imported.json
++        target: /app/app/data/detection_ruleset_imported.json
++        read_only: true
++        bind:
++          create_host_path: false

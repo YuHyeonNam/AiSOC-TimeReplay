@@ -1,0 +1,145 @@
+diff --git a/services/agents/app/api/copilot.py b/services/agents/app/api/copilot.py
+index a3fe383..c4c3ba4 100644
+--- a/services/agents/app/api/copilot.py
++++ b/services/agents/app/api/copilot.py
+@@ -17,18 +17,22 @@ from __future__ import annotations
+ 
+ import asyncio
+ import json
++import os
++import re
+ import uuid
+ from collections.abc import AsyncIterator
+-from datetime import UTC, datetime
++from datetime import UTC, datetime, timedelta
+ from typing import Any, Literal
+ 
++import httpx
+ import structlog
+-from fastapi import APIRouter, Depends, HTTPException, status
++from fastapi import APIRouter, Depends, HTTPException, Request, status
+ from fastapi.responses import StreamingResponse
+ from pydantic import BaseModel, Field
+ 
+ from app.api import conversation_store
+ from app.api.copilot_grounding import ground_answer, sources_from_context
++from app.security.peer_tokens import api_bearer_headers
+ from app.security.tenant_scope import (
+     TenantPrincipal,
+     TenantScopeError,
+@@ -70,7 +74,7 @@ class CopilotChatResponse(BaseModel):
+     #: fell back to a canned paragraph (no API key, or the call failed).
+     #: The console must label a ``template`` reply rather than presenting it as
+     #: analysis of the user's environment.
+-    source: Literal["llm", "template"] = "llm"
++    source: Literal["llm", "template", "records"] = "llm"
+     #: Why no model answered, when ``source`` is ``template``. Additive
+     #: rather than a third ``source`` value, so existing clients branching
+     #: on ``template`` keep working while a new one can tell "nothing is
+@@ -234,6 +238,8 @@ async def _get_openai_reply(
+                 "content": (
+                     "You are AiSOC Copilot, an AI assistant for security operations. "
+                     "Help analysts investigate alerts, correlate events, and respond to threats. "
++                    "When no records were provided, say so. Never invent an alert, count, timestamp, "
++                    "or claim that you inspected this tenant's data. "
+                     "Be concise, technical, and actionable. Reference MITRE ATT&CK techniques "
+                     "when relevant. Format recommendations as numbered steps when appropriate."
+                 ),
+@@ -265,6 +271,63 @@ async def _get_openai_reply(
+ # ---------------------------------------------------------------------------
+ 
+ 
++_ALERT_WINDOW = re.compile(
++    r"(?:summari[sz]e|list|show(?: me)?)\s+(?:the\s+)?(?P<severity>critical|high|medium|low|info)"
++    r"\s+alerts?\s+(?:in|over|for|from)\s+(?:the\s+)?(?:last|past)\s+"
++    r"(?P<hours>\d{1,3})\s*(?:h|hrs?|hours?)[.!?]?",
++    re.IGNORECASE,
++)
++
++
++async def _reply_for_request(req, request, principal, tenant_id, history):
++    window = _ALERT_WINDOW.fullmatch(req.message.strip())
++    if window is None:
++        return await _get_openai_reply(history, req.message)
++
++    severity = window["severity"].lower()
++    hours = int(window["hours"])
++    if hours == 0:
++        return "Choose a time range greater than zero hours.", "records", None
++    cutoff = datetime.now(UTC) - timedelta(hours=hours)
++    matches: list[dict[str, Any]] = []
++    try:
++        if principal.delegated:
++            headers = api_bearer_headers(str(tenant_id))
++        else:
++            # Keep the user's alerts:read permission and tenant scope enforced by the API.
++            headers = {"Authorization": request.headers["Authorization"]}
++        api_url = os.getenv("AISOC_API_URL", "http://api:8000").rstrip("/")
++        async with asyncio.timeout(15), httpx.AsyncClient() as client:
++            page = 1
++            while True:
++                response = await client.get(
++                    f"{api_url}/api/v1/alerts", headers=headers,
++                    params={"severity": severity, "sort": "newest", "page_size": 200, "page": page},
++                )
++                response.raise_for_status()
++                results = response.json()
++                items = results["items"]
++                for row in items:
++                    created = datetime.fromisoformat(row["created_at"].replace("Z", "+00:00"))
++                    if created < cutoff:
++                        break
++                    matches.append(row)
++                else:
++                    if items and page < results["pages"]:
++                        page += 1
++                        continue
++                break
++    except (httpx.HTTPError, TimeoutError, ValueError, KeyError, TypeError, RuntimeError) as exc:
++        logger.warning("copilot.alert_lookup_failed", error_type=type(exc).__name__)
++        return "I couldn't retrieve the alert records for this request. Check the Alerts page and your access.", "records", None
++
++    if not matches:
++        return f"AiSOC Alerts returned 0 {severity} alerts in the last {hours} hours.", "records", None
++    summary = f"AiSOC Alerts returned {len(matches)} {severity} alerts in the last {hours} hours."
++    latest = [" ".join(row["title"].split()).replace("`", "'") for row in matches[:5]]
++    return summary + "\n\nLatest alerts\n" + "\n".join(f"- `{title}`" for title in latest), "records", None
++
++
+ @router.get("/conversations")
+ async def list_conversations(
+     limit: int = 20,
+@@ -296,6 +359,7 @@ async def get_conversation(
+ @router.post("/chat", response_model=CopilotChatResponse)
+ async def chat(
+     req: CopilotChatRequest,
++    request: Request,
+     principal: TenantPrincipal = Depends(require_console_or_service_auth),
+ ) -> CopilotChatResponse:
+     tenant_id = _tenant_of(principal)
+@@ -316,7 +380,7 @@ async def chat(
+     }
+ 
+     history = {"messages": [*(existing.messages if existing else []), user_msg]}
+-    reply_text, reply_source, reply_reason = await _get_openai_reply(history, req.message)
++    reply_text, reply_source, reply_reason = await _reply_for_request(req, request, principal, tenant_id, history)
+ 
+     assistant_msg: dict[str, Any] = {
+         "id": str(uuid.uuid4()),
+@@ -354,6 +418,7 @@ async def chat(
+ @router.post("/chat/stream")
+ async def chat_stream(
+     req: CopilotChatRequest,
++    request: Request,
+     principal: TenantPrincipal = Depends(require_console_or_service_auth),
+ ) -> StreamingResponse:
+     """Stream a chat reply as NDJSON deltas."""
+@@ -373,7 +438,7 @@ async def chat_stream(
+     }
+     history = {"messages": [*(existing.messages if existing else []), user_msg]}
+ 
+-    reply_text, reply_source, reply_reason = await _get_openai_reply(history, req.message)
++    reply_text, reply_source, reply_reason = await _reply_for_request(req, request, principal, tenant_id, history)
+     msg_id = str(uuid.uuid4())
+     assistant_msg: dict[str, Any] = {
+         "id": msg_id,
