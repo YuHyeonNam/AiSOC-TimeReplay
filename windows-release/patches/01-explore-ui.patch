@@ -1,0 +1,124 @@
+diff --git a/apps/web/src/components/explore/ExploreView.test.tsx b/apps/web/src/components/explore/ExploreView.test.tsx
+index 69eed8a..f0b2d29 100644
+--- a/apps/web/src/components/explore/ExploreView.test.tsx
++++ b/apps/web/src/components/explore/ExploreView.test.tsx
+@@ -284,6 +284,23 @@ describe('ExploreView', () => {
+     expect(screen.queryByTestId('query-disclosure')).not.toBeInTheDocument();
+   });
+ 
++  it('re-runs an unedited translation with its original question and time range', async () => {
++    api.execute.mockResolvedValue(executeResponse());
++    const user = userEvent.setup();
++    render(<ExploreView />);
++    await user.type(screen.getByLabelText(/Ask in plain English/i), 'Keyword: WPScan');
++    await user.click(screen.getByRole('button', { name: 'Ask' }));
++    await screen.findByRole('table');
++
++    await user.click(screen.getByRole('button', { name: 'Run query' }));
++
++    expect(api.execute).toHaveBeenCalledTimes(2);
++    expect(api.execute).toHaveBeenLastCalledWith({
++      question: 'Keyword: WPScan', time_range_hours: 24, max_rows: 500,
++    });
++    expect(api.sql).not.toHaveBeenCalled();
++  });
++
+   it('surfaces a backend error without crashing', async () => {
+     api.sql.mockRejectedValue(new Error('rate limited'));
+     const user = userEvent.setup();
+diff --git a/apps/web/src/components/explore/ExploreView.tsx b/apps/web/src/components/explore/ExploreView.tsx
+index 2bc4d3a..80310ae 100644
+--- a/apps/web/src/components/explore/ExploreView.tsx
++++ b/apps/web/src/components/explore/ExploreView.tsx
+@@ -217,6 +217,11 @@ function EventsExplorer() {
+     'SELECT event_time, severity, connector_type, user_name\nFROM raw_events\nORDER BY event_time DESC\nLIMIT 100',
+   );
+   const [answer, setAnswer] = useState<NlQueryExecuteResponse | null>(null);
++  const [translation, setTranslation] = useState<{
++    sql: string;
++    question: string;
++    hours: number;
++  } | null>(null);
+   const [rawResult, setRawResult] = useState<LakeQueryResponse | null>(null);
+   const [error, setError] = useState<string | null>(null);
+   const [running, setRunning] = useState(false);
+@@ -242,7 +247,7 @@ function EventsExplorer() {
+   }, []);
+ 
+   const ask = useCallback(
+-    async (q: string) => {
++    async (q: string, rangeHours: number) => {
+       const trimmed = q.trim();
+       if (!trimmed) return;
+       setRunning(true);
+@@ -250,7 +255,7 @@ function EventsExplorer() {
+       try {
+         const res = await nlQueryApi.execute({
+           question: trimmed,
+-          time_range_hours: hours,
++          time_range_hours: rangeHours,
+           max_rows: 500,
+         });
+         setAnswer(res);
+@@ -260,6 +265,7 @@ function EventsExplorer() {
+           // Keep the editor in step with what ran, so "Run query" re-runs
+           // the same thing rather than whatever was last typed.
+           setSql(res.executed_query);
++          setTranslation({ sql: res.executed_query, question: trimmed, hours: rangeHours });
+         }
+         if (res.execution_error) {
+           toast.error('The query ran into an error — see the panel below');
+@@ -272,9 +278,16 @@ function EventsExplorer() {
+         setRunning(false);
+       }
+     },
+-    [hours],
++    [],
+   );
+ 
++  const runEditor = () => {
++    if (translation?.sql === sql) {
++      return ask(translation.question, translation.hours);
++    }
++    return runSql(sql);
++  };
++
+   const columns = answer?.result?.columns ?? rawResult?.columns ?? [];
+   const allRows = useMemo<unknown[][]>(
+     () => (answer?.result?.rows as unknown[][] | undefined) ?? rawResult?.rows ?? [],
+@@ -318,7 +331,7 @@ function EventsExplorer() {
+         className="flex flex-col gap-2"
+         onSubmit={(e) => {
+           e.preventDefault();
+-          void ask(question);
++          void ask(question, hours);
+         }}
+       >
+         <label htmlFor="explore-nl" className="text-sm font-medium text-slate-300">
+@@ -359,7 +372,7 @@ function EventsExplorer() {
+               type="button"
+               onClick={() => {
+                 setQuestion(q);
+-                void ask(q);
++                void ask(q, hours);
+               }}
+               className="rounded-full border border-slate-700 px-3 py-1 text-xs text-slate-300 hover:border-slate-500"
+             >
+@@ -387,7 +400,7 @@ function EventsExplorer() {
+           <button
+             type="button"
+             disabled={running}
+-            onClick={() => void runSql(sql)}
++            onClick={() => void runEditor()}
+             className="rounded-lg bg-slate-700 px-4 py-2 text-sm font-medium text-slate-100 hover:bg-slate-600 disabled:opacity-50"
+           >
+             {running ? 'Running…' : 'Run query'}
+@@ -426,7 +439,7 @@ function EventsExplorer() {
+         }
+         error={error ?? answer?.execution_error ?? null}
+         loading={running}
+-        onRetry={() => void runSql(sql)}
++        onRetry={() => void runEditor()}
+         onExport={exportCsv}
+         facets={availableFacets}
+         activeFilters={facetFilters}

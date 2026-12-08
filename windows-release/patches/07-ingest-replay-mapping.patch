@@ -1,0 +1,42 @@
+diff --git a/services/ingest/internal/normalizer/templates/syslog.yaml b/services/ingest/internal/normalizer/templates/syslog.yaml
+--- a/services/ingest/internal/normalizer/templates/syslog.yaml
++++ b/services/ingest/internal/normalizer/templates/syslog.yaml
+@@ -37,6 +37,11 @@
+   facility: metadata.labels.facility
+   format: metadata.labels.syslog_format
+   raw: raw_data
++  source_host: src_endpoint.hostname
++  user: actor.user.name
++  process_name: process.name
++  src_ip: src_endpoint.ip
++  dst_ip: dst_endpoint.ip
+ severity_field: severity
+ # The syslog ladder runs most-severe-first and OCSF's runs the other way,
+ # so this is a reversal rather than a rescale. emerg/alert/crit all reach
+@@ -54,5 +59,7 @@
+   debug: 1
+ time_field: timestamp
+ message_field: message
++technique_fields:
++  - mitre_techniques
+ constants:
+   source_type: syslog
+diff --git a/services/ingest/internal/normalizer/templates/leef-syslog.yaml b/services/ingest/internal/normalizer/templates/leef-syslog.yaml
+--- a/services/ingest/internal/normalizer/templates/leef-syslog.yaml
++++ b/services/ingest/internal/normalizer/templates/leef-syslog.yaml
+@@ -36,6 +36,7 @@
+   msg: message
+   policy: finding.title
+   raw: raw_data
++  process_name: process.name
+ severity_field: sev
+ # LEEF's `sev` is 1-10, where 1 is least severe — the same scale CEF uses
+ # and the opposite of syslog's. Mapped to the five OCSF tiers the rest of
+@@ -57,5 +58,7 @@
+   Critical: 6
+ time_field: devTime
+ message_field: msg
++technique_fields:
++  - mitre_techniques
+ constants:
+   source_type: leef-syslog
