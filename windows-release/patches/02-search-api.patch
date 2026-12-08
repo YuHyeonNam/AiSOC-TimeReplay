@@ -1,0 +1,490 @@
+diff --git a/services/api/app/api/v1/endpoints/nl_query.py b/services/api/app/api/v1/endpoints/nl_query.py
+--- a/services/api/app/api/v1/endpoints/nl_query.py
++++ b/services/api/app/api/v1/endpoints/nl_query.py
+@@ -34,9 +34,11 @@
+ from __future__ import annotations
+ 
+ import contextlib
++import json
++import re
+ import sys
+ import uuid
+-from datetime import UTC, datetime
++from datetime import UTC, datetime, timedelta
+ from pathlib import Path
+ from typing import TYPE_CHECKING, Annotated, Any, Literal
+ from urllib.parse import urlparse
+@@ -65,7 +67,7 @@
+     resolve_tenant_warehouse,
+ )
+ from app.services.event_warehouse.elasticsearch import elastic_auth_header
+-from app.services.lake_hunt import HuntCompileError, compile_hunt
++from app.services.lake_hunt import EVIDENCE_COLUMNS, CompiledHunt, HuntCompileError, compile_hunt
+ from app.services.model_aliases import chat_completions_url, resolve_model_alias
+ 
+ if TYPE_CHECKING:
+@@ -215,6 +217,9 @@
+ 
+ 
+ class NLQueryExecuteRequest(NLQueryTranslateRequest):
++    question: str = Field(..., min_length=1, max_length=2_000, description="Search text or a security question.")
++    hunt_dialects: bool = False
++    time_range_minutes: int | None = Field(None, ge=1, le=59, description="Sub-hour look-back for the local event lake.")
+     es_url: str | None = Field(
+         None,
+         description=(
+@@ -242,6 +247,7 @@
+ 
+ 
+ class NLQueryExecuteResponse(NLQueryTranslateResponse):
++    dialects: dict[str, str] = Field(default_factory=dict)
+     result: QueryResult | None = None
+     execution_error: str | None = None
+     #: Which backend produced `result`. An analyst must be able to tell
+@@ -423,6 +429,30 @@
+ # ────────────────────────────────────────────────────────────────────────────
+ 
+ 
++def _lake_lookback(body: NLQueryExecuteRequest, *, parse_question: bool) -> tuple[int, int | None]:
++    hours, minutes = body.time_range_hours, body.time_range_minutes
++    if not parse_question:
++        return hours, minutes
++
++    # A time range in prose takes precedence over the screen default.
++    # Quoted text belongs to the search term.
++    question = body.question.translate(str.maketrans('“”', '""'))
++    prose = re.sub(r'"[^"]*"', "", question)
++    window = re.search(
++        r"\b(?:in|over|during)\s+(?:the\s+)?(?:last|past|previous)\s+(\d{1,4})\s+"
++        r"(minutes?|hours?|days?|weeks?)\b",
++        prose,
++        re.IGNORECASE,
++    )
++    if not window:
++        return hours, minutes
++    amount = max(1, int(window[1]))
++    unit = window[2].lower().rstrip("s")
++    if unit == "minute":
++        return hours, amount
++    return min(8760, amount * {"hour": 1, "day": 24, "week": 168}[unit]), None
++
++
+ async def _execute_against_lake(
+     base: NLQueryExecuteResponse,
+     translated: TranslatedQuery,
+@@ -437,26 +467,64 @@
+     rather than rewritten in afterwards.
+     """
+     base.executed_against = "lake"
++    intents = translated.intents
++    if not (intents.filters or intents.aggregations or intents.group_by or intents.distinct):
++        question = body.question.strip()
++        if not re.fullmatch(
++            r"(?:show|find|list)\s+(?:me\s+)?(?:(?:all|recent|latest)\s+)?(?:logs|events)"
++            r"(?:\s+in\s+(?:the\s+)?(?:last|past)\s+\d{1,3}\s+(?:minutes?|hours?|days?|weeks?))?[.!]?",
++            question, re.IGNORECASE,
++        ):
++            base.execution_error = (
++                "No search condition could be derived. Ask for logs containing a term "
++                "or specify a field, value, and time range."
++            )
++            return base
++    hours, minutes = _lake_lookback(body, parse_question=True)
+     try:
+         compiled = compile_hunt(
+             translated.intents,
+             tenant_id=str(user.tenant_id),
+-            hours=body.time_range_hours,
++            hours=hours,
+             limit=body.max_rows,
++            include_evidence=True,
++            minutes=minutes,
+         )
+     except HuntCompileError as exc:
+         base.execution_error = f"Could not compile this question into a lake query: {exc}"
+         return base
+-
++    if compiled.unsupported_fields:
++        base.unsupported_filters = compiled.unsupported_fields
++        base.execution_error = (
++            "The event lake cannot apply these conditions: "
++            + ", ".join(compiled.unsupported_fields)
++            + ". Adjust the question or use the translated query in a compatible backend."
++        )
++        return base
++
++    return await _run_lake_query(base, compiled)
++
++
++async def _run_lake_query(base: NLQueryExecuteResponse, compiled: CompiledHunt) -> NLQueryExecuteResponse:
++    base.executed_against = "lake"
+     base.unsupported_filters = compiled.unsupported_fields
+     # Recorded before execution, so a failed query still shows what was tried.
+     # A query that errored is exactly the one an analyst wants to read.
+-    base.executed_query = compiled.sql
++    sql = compiled.sql
++    # Preserve IPv6 and display IPv4-mapped addresses in dotted form.
++    for column in ("source_ip", "dest_ip"):
++        sql = sql.replace(
++            f"toString({column}) AS {column}",
++            f"replaceRegexpOne(toString({column}), '^::ffff:', '') AS {column}",
++        )
++    base.executed_query = sql
+     base.executed_query_language = "sql"
+     base.executed_query_params = dict(compiled.params or {})
++    if base.dialects:
++        base.dialects["sql"] = sql
+ 
+     try:
+-        result = await execute_lake_query(compiled.sql, params=compiled.params)
++        result = await execute_lake_query(sql, params=compiled.params)
+     except LakeQueryTimeoutError as exc:
+         base.execution_error = f"Lake query timed out: {exc}"
+         return base
+@@ -475,6 +543,152 @@
+         took_ms=result.elapsed_ms,
+     )
+     return base
++
++
++def _lucene_word(value: str) -> str:
++    return re.sub(r'([+\-!(){}\[\]^"~*?:\\/\s&|<>])', r'\\\1', value)
++
++
++def _lucene_filters(intents: Any, hours: int, minutes: int | None) -> str:
++    period = f"{minutes}m" if minutes else f"{hours}h"
++    clauses = [f"@timestamp:[now-{period} TO now]"]
++    for field, op, value in intents.filters:
++        quoted = json.dumps(value, ensure_ascii=False)
++        if op == "LIKE":
++            clause = f"{field}:*{_lucene_word(value)}*"
++        elif op == "IN":
++            clause = f"{field}:(" + " OR ".join(json.dumps(v, ensure_ascii=False) for v in json.loads(value)) + ")"
++        elif op in {">", ">=", "<", "<="}:
++            ranges = {">": f"{{{quoted} TO *}}", ">=": f"[{quoted} TO *]",
++                      "<": f"{{* TO {quoted}}}", "<=": f"[* TO {quoted}]"}
++            clause = f"{field}:{ranges[op]}"
++        else:
++            clause = f"{field}:{quoted}"
++            if op == "!=":
++                clause = f"NOT {clause}"
++        clauses.append(clause)
++    return " AND ".join(clauses)
++
++
++def _text_dialects(body: NLQueryExecuteRequest, compiled: CompiledHunt) -> dict[str, str]:
++    params = compiled.params
++    term = params.get("agent") or params.get("keyword")
++    if not term:
++        return {}
++    field = "user_agent.original" if "agent" in params else "message"
++    # Exact phrases and escaped wildcard patterns retain the same search term
++    # without interpreting it as query syntax.
++    exact = "agent" in params and " = %(agent)s" in compiled.sql
++    token = json.dumps(term, ensure_ascii=False)
++    pattern = json.dumps("*" + term.replace("\\", "\\\\").replace("*", "\\*").replace("?", "\\?") + "*", ensure_ascii=False)
++    period = f'{params["minutes"]}m' if "minutes" in params else f'{params.get("hours", body.time_range_hours)}h'
++    esql_period = f'{params["minutes"]} minutes' if "minutes" in params else f'{params.get("hours", body.time_range_hours)} hours'
++    column = field.replace(".", "_")
++    kql_op, esql_op = ("==", "==") if exact else ("contains", "LIKE")
++    value = token if exact else pattern
++    lucene = token if exact else "*" + _lucene_word(term) + "*"
++    return {
++        "sql": compiled.sql,
++        "kql": f"Logs\n| where timestamp > ago({period})\n| where {column} {kql_op} {token}\n| take {min(body.max_rows, 500)}",
++        "lucene": f"@timestamp:[now-{period} TO now] AND {field}:{lucene}",
++        "esql": f"FROM {body.index_pattern}\n| WHERE @timestamp > NOW() - {esql_period}\n| WHERE {field} {esql_op} {value}\n| LIMIT {min(body.max_rows, 500)}",
++    }
++
++
++def _compile_text_search(body: NLQueryExecuteRequest, tenant_id: uuid.UUID) -> CompiledHunt | None:
++    """Compile explicit text searches without sending them to the question translator."""
++    question = body.question.strip()
++    keyword = re.fullmatch(r"(?:keyword|키워드)\s*:\s*(.*)", question, re.IGNORECASE)
++    bare_term = re.fullmatch(
++        r'(?:"([^"\r\n]{1,160})"|([\w][\w./-]{0,159}))',
++        question.translate(str.maketrans('“”', '""')),
++    )
++    # Match only an unambiguous single-term request. Leave severity, event
++    # categories and richer analyst questions with the normal translator.
++    ua = re.fullmatch(
++        r'(?:show|find|list)\s+(?:me\s+)?(?:all\s+)?(?:web\s+)?(?:events|logs|requests)\s+'
++        r'(?:where|whose)\s+(?:the\s+)?user[ _-]?agent\s+(contains|equals|is)\s+'
++        r'(?:"([^"]+)"|([\w.-]+))(?:\s+in\s+the\s+(?:last|past)\s+\d{1,3}\s+(?:minutes?|hours?|days?|weeks?))?[.!]?',
++        question.translate(str.maketrans('“”', '""')), re.IGNORECASE,
++    )
++    plain = re.fullmatch(
++        r"(?:show|find|list)\s+(?:me\s+)?(?:all\s+)?([\w.-]+)\s+(?:logs|events)"
++        r"(?:\s+in\s+(?:the\s+)?(?:last|past)\s+\d{1,3}\s+(?:minutes?|hours?|days?|weeks?))?[.!]?",
++        question,
++        re.IGNORECASE,
++    )
++    containing = re.fullmatch(
++        r'(?:show|find|list)\s+(?:me\s+)?(?:all\s+)?(?:events|logs)\s+'
++        r'containing\s+(?:"([^"]+)"|([\w.-]+))'
++        r'(?:\s+in\s+(?:the\s+)?(?:last|past)\s+\d{1,3}\s+(?:minutes?|hours?|days?|weeks?))?[.!]?',
++        question.translate(str.maketrans('“”', '""')), re.IGNORECASE,
++    )
++    korean_term = re.fullmatch(
++        r'"?([\w.-]+)"?\s*(?:이|가)?\s*(?:포함된\s*)?(?:로그|이벤트)(?:를|을)?\s*(?:찾아줘|보여줘|검색해줘|검색)?[.!]?',
++        question.translate(str.maketrans('“”', '""')),
++    )
++    if korean_term and korean_term[1] in {"전체", "최근", "최신", "모든", "실패", "오류", "정상"}:
++        korean_term = None
++    if plain and plain[1].casefold() in {
++        "the", "all", "recent", "latest", "new", "critical", "high", "medium", "low", "informational",
++        "info", "failed", "successful", "login", "logon", "dns", "file", "process", "network", "authentication",
++    }:
++        plain = None
++    batch = re.fullmatch(
++        r"(?:batch|회차)\s*:\s*(replay-(\d{8}T\d{6})-[0-9a-f]{8})"
++        r"(?:\s+(?:keyword|키워드)\s*:\s*(.*))?",
++        question,
++        re.IGNORECASE,
++    )
++    if not any((keyword, batch, plain, ua, containing, korean_term, bare_term)):
++        if re.match(r"(?:batch|회차)\s*:", question, re.IGNORECASE):
++            raise HTTPException(status_code=422, detail="회차 ID 전체를 복사해 입력하세요.")
++        return None
++
++    params: dict[str, Any] = {"tenant_id": str(tenant_id)}
++    filters = ["tenant_id = %(tenant_id)s"]
++    if batch:
++        try:
++            start = datetime.strptime(batch[2].upper(), "%Y%m%dT%H%M%S") - timedelta(minutes=1)
++        except ValueError as exc:
++            raise HTTPException(status_code=422, detail="회차 ID의 날짜를 확인하세요.") from exc
++        batch_id = f"replay-{batch[2].upper()}-{batch[1].rsplit('-', 1)[1].lower()}"
++        params.update(batch_id=batch_id, start=start.strftime("%Y-%m-%d %H:%M:%S"))
++        filters.extend([
++            "event_time >= toDateTime(%(start)s, 'UTC')",
++            "JSONExtractString(raw_payload, 'replay_session') = %(batch_id)s",
++        ])
++        term = batch[3]
++    else:
++        hours, minutes = _lake_lookback(body, parse_question=bool(plain or ua or containing))
++        if minutes is None:
++            params["hours"] = hours
++            filters.append("event_time >= now() - INTERVAL %(hours)s HOUR")
++        else:
++            params["minutes"] = minutes
++            filters.append("event_time >= now() - INTERVAL %(minutes)s MINUTE")
++        literal = keyword or plain or korean_term
++        match = containing or bare_term
++        term = literal[1] if literal else (match[1] or match[2]) if match else None
++
++    if ua:
++        params["agent"] = ua[2] or ua[3]
++        field = "JSONExtractString(raw_payload, 'user_agent')"
++        filters.append(f"positionCaseInsensitiveUTF8({field}, %(agent)s) > 0" if ua[1].lower() == "contains" else f"{field} = %(agent)s")
++    if term is not None:
++        term = term.strip()
++        if not 1 <= len(term) <= 160:
++            raise HTTPException(status_code=422, detail="키워드는 1~160자로 입력하세요.")
++        params["keyword"] = term
++        filters.append("positionCaseInsensitiveUTF8(raw_payload, %(keyword)s) > 0")
++
++    original_time, evidence_file, message = EVIDENCE_COLUMNS
++    sql = (
++        f"SELECT event_time, {original_time}, {evidence_file}, connector_type, severity, {message} "
++        "FROM aisoc.raw_events WHERE " + " AND ".join(filters)
++        + f" ORDER BY event_time DESC LIMIT {min(body.max_rows, 500)}"
++    )
++    return CompiledHunt(sql=sql, params=params, unsupported_fields=[])
+ 
+ 
+ @router.post(
+@@ -505,14 +719,33 @@
+     "/execute",
+     response_model=NLQueryExecuteResponse,
+     status_code=status.HTTP_200_OK,
+-    summary="Translate NL question and execute ES|QL against Elasticsearch",
++    summary="Search events by keyword, batch ID, or natural language",
+ )
+ async def execute_query(
+     body: NLQueryExecuteRequest,
+     user: Annotated[AuthUser, Depends(require_permission("lake:query"))],
+     db: TenantDBSession,
+ ) -> NLQueryExecuteResponse:
+-    translated, engine = await _translate(body.question, body.index_pattern, body.time_range_hours)
++    if not body.es_api_key:
++        compiled = _compile_text_search(body, user.tenant_id)
++        if compiled is not None:
++            base = NLQueryExecuteResponse(
++                request_id=uuid.uuid4(),
++                question=body.question,
++                esql="",
++                spl="",
++                kql="",
++                explanation="AiSOC 저장 이벤트에서 지정한 회차 또는 키워드를 찾았습니다.",
++                created_at=datetime.now(UTC),
++                engine="deterministic",
++                grammar_validated=True,
++            )
++            if body.hunt_dialects:
++                base.dialects = _text_dialects(body, compiled)
++            return await _run_lake_query(base, compiled)
++    # Users often paste typographic double quotes from the exercise guide.
++    question = body.question.translate(str.maketrans('“”', '""'))
++    translated, engine = await _translate(question, body.index_pattern, body.time_range_hours)
+ 
+     base = NLQueryExecuteResponse(
+         request_id=uuid.uuid4(),
+@@ -525,6 +758,21 @@
+         engine=engine,
+         grammar_validated=True,
+     )
++    if body.hunt_dialects:
++        hours, minutes = _lake_lookback(body, parse_question=True)
++        intents = translated.intents
++        base.dialects = {
++            "esql": translated.esql,
++            "kql": translated.kql,
++            "lucene": _lucene_filters(intents, hours, minutes),
++        }
++        try:
++            base.dialects["sql"] = compile_hunt(
++                translated.intents, tenant_id=str(user.tenant_id), hours=hours,
++                limit=body.max_rows, include_evidence=True, minutes=minutes,
++            ).sql
++        except HuntCompileError:
++            pass
+ 
+     # The cluster is resolved from the caller's own tenant — either their
+     # vault-stored `elastic` connector or, failing that, the deployment-wide
+@@ -557,6 +805,10 @@
+         # This endpoint used to return "ES_URL not configured" and stop, which
+         # left a tenant unable to query any of the data they had ingested.
+         return await _execute_against_lake(base, translated, body, user)
++
++    if body.time_range_minutes is not None:
++        base.execution_error = "Sub-hour time ranges are available for AiSOC's event lake only."
++        return base
+ 
+     base.executed_against = "elasticsearch"
+     base.executed_query = translated.esql
+diff --git a/services/api/app/services/lake_hunt.py b/services/api/app/services/lake_hunt.py
+index 9ff104d..d454c5a 100644
+--- a/services/api/app/services/lake_hunt.py
++++ b/services/api/app/services/lake_hunt.py
+@@ -92,6 +92,14 @@ _SCALAR_OPS = {
+ 
+ MAX_LIMIT = 1000
+ 
++# These metadata fields are optional in the event lake. Preserve the empty
++# value for events that were collected without a replay source or timestamp.
++EVIDENCE_COLUMNS = (
++    "JSONExtractString(raw_payload, 'original_time') AS original_time",
++    "JSONExtractString(raw_payload, 'source_file') AS evidence_file",
++    "substringUTF8(JSONExtractString(raw_payload, 'message'), 1, 600) AS message",
++)
++
+ 
+ @dataclass(frozen=True)
+ class CompiledHunt:
+@@ -214,6 +222,8 @@ def compile_hunt(
+     tenant_id: str,
+     hours: int = 24,
+     limit: int | None = None,
++    include_evidence: bool = False,
++    minutes: int | None = None,
+ ) -> CompiledHunt:
+     """Compile translator intents into a tenant-scoped lake query.
+ 
+@@ -221,11 +231,17 @@ def compile_hunt(
+     this works against both the API's vendored translator and the agents' copy
+     without importing either.
+     """
+-    params: dict[str, Any] = {"tenant_id": tenant_id, "hours": max(1, int(hours))}
++    params: dict[str, Any] = {"tenant_id": tenant_id}
++    if minutes is None:
++        params["hours"] = max(1, int(hours))
++        interval = "%(hours)s HOUR"
++    else:
++        params["minutes"] = max(1, int(minutes))
++        interval = "%(minutes)s MINUTE"
+     where = [
+         # Structural, not rewritten in afterwards.
+         "tenant_id = %(tenant_id)s",
+-        "event_time >= now() - INTERVAL %(hours)s HOUR",
++        f"event_time >= now() - INTERVAL {interval}",
+     ]
+     unsupported: list[str] = []
+ 
+@@ -253,13 +269,15 @@ def compile_hunt(
+             continue
+         group_by.append(column)
+ 
+-    select = _select_clause(intents, group_by, unsupported)
++    select = _select_clause(intents, group_by, unsupported, include_evidence=include_evidence)
+     sql = f"SELECT {', '.join(select)} FROM {LAKE_TABLE} WHERE {' AND '.join(where)}"
+ 
+     if group_by:
+         sql += f" GROUP BY {', '.join(group_by)}"
+ 
+-    sql += f" ORDER BY {_order_clause(intents, group_by)}"
++    # A single aggregate row has no event timestamp to sort on.
++    if group_by or not getattr(intents, "aggregations", None) or getattr(intents, "distinct", None):
++        sql += f" ORDER BY {_order_clause(intents, group_by)}"
+ 
+     effective_limit = min(int(limit or getattr(intents, "limit", 500) or 500), MAX_LIMIT)
+     sql += f" LIMIT {max(1, effective_limit)}"
+@@ -267,7 +285,9 @@ def compile_hunt(
+     return CompiledHunt(sql=sql, params=params, unsupported_fields=sorted(set(unsupported)))
+ 
+ 
+-def _select_clause(intents: Any, group_by: list[str], unsupported: list[str]) -> list[str]:
++def _select_clause(
++    intents: Any, group_by: list[str], unsupported: list[str], *, include_evidence: bool
++) -> list[str]:
+     """Projection: aggregations when asked for, otherwise the event columns."""
+     aggregations = getattr(intents, "aggregations", []) or []
+     distinct = getattr(intents, "distinct", None)
+@@ -289,6 +309,7 @@ def _select_clause(intents: Any, group_by: list[str], unsupported: list[str]) ->
+ 
+     return [
+         "event_time",
++        *(EVIDENCE_COLUMNS if include_evidence else ()),
+         "severity",
+         "connector_type",
+         "src_hostname",
+diff --git a/services/api/tests/test_lake_hunt.py b/services/api/tests/test_lake_hunt.py
+index 8b8ceac..d82bf47 100644
+--- a/services/api/tests/test_lake_hunt.py
++++ b/services/api/tests/test_lake_hunt.py
+@@ -70,6 +70,22 @@ def test_a_time_window_is_always_applied():
+     assert compiled.params["hours"] == 6
+ 
+ 
++def test_explore_projects_evidence_without_changing_filters_or_aggregations():
++    event = _Intents(filters=[("message", "LIKE", "WPScan")])
++    standard = compile_hunt(event, tenant_id=TENANT)
++    explore = compile_hunt(event, tenant_id=TENANT, include_evidence=True)
++    for column in ("original_time", "evidence_file", "message"):
++        assert f"AS {column}" in explore.sql
++        assert f"AS {column}" not in standard.sql
++    assert explore.params == standard.params
++    assert explore.sql.split(" FROM ", 1)[1] == standard.sql.split(" FROM ", 1)[1]
++
++    for aggregate in (_Intents(group_by=["user.name"]), _Intents(distinct="user.name")):
++        assert compile_hunt(aggregate, tenant_id=TENANT, include_evidence=True) == compile_hunt(
++            aggregate, tenant_id=TENANT
++        )
++
++
+ # ── no user text in the SQL ───────────────────────────────────────────────
+ 
+ 
+@@ -231,6 +247,12 @@ def test_an_aggregate_query_is_not_ordered_by_an_ungrouped_column():
+     assert "ORDER BY event_time" not in compiled.sql
+ 
+ 
++def test_a_global_count_does_not_sort_by_an_event_column():
++    compiled = compile_hunt(_Intents(aggregations=[("COUNT", None, "event_count")]), tenant_id=TENANT)
++    assert "count() AS event_count" in compiled.sql
++    assert "ORDER BY" not in compiled.sql
++
++
+ def test_a_flat_query_orders_by_time_descending():
+     assert "ORDER BY event_time DESC" in compile_hunt(_Intents(), tenant_id=TENANT).sql
+ 
