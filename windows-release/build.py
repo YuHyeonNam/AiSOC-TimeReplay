@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+from urllib.request import urlopen
 
 BASE = "c20e5510a179f6b64359279220838db23f59a41f"
 PACKAGE = "AiSOC-Windows-v22.2.0"
@@ -37,9 +38,9 @@ MODULES = {
 SERVICES = ("api", "agents", "ingest-worker", "fusion", "web")
 
 
-def run(*args, capture=False):
+def run(*args, capture=False, cwd=None):
     return subprocess.run(
-        args, check=True, text=True, stdout=subprocess.PIPE if capture else None
+        args, check=True, text=True, cwd=cwd, stdout=subprocess.PIPE if capture else None
     ).stdout
 
 
@@ -66,6 +67,52 @@ def check_bundle(archive):
     expected = sidecar.read_text(encoding="utf-8-sig").split()[0].lower()
     if not re.fullmatch(r"[a-f0-9]{64}", expected) or digest(archive) != expected:
         raise RuntimeError("Base package SHA-256 mismatch")
+
+
+def get_default_bundle(cache):
+    cache.mkdir(parents=True, exist_ok=True)
+    manifest = json.loads((ROOT / "windows-release" / "inputs.json").read_text(encoding="utf-8"))
+    archive = cache / f"{PACKAGE}.tar"
+    expected = manifest["archive_sha256"]
+    if archive.is_file() and digest(archive) == expected:
+        return archive
+    with tempfile.TemporaryDirectory(prefix="download-", dir=cache) as temporary:
+        pending = Path(temporary) / archive.name
+        with pending.open("wb") as output:
+            for name, size, sha256 in manifest["parts"]:
+                print(f"Downloading {name}", flush=True)
+                count = 0
+                part = hashlib.sha256()
+                with urlopen(f'{manifest["release"]}/{name}', timeout=60) as incoming:
+                    while chunk := incoming.read(1024 * 1024):
+                        count += len(chunk)
+                        if count > size:
+                            raise RuntimeError(f"Unexpected file size: {name}")
+                        part.update(chunk)
+                        output.write(chunk)
+                if count != size or part.hexdigest() != sha256:
+                    raise RuntimeError(f"Release part failed SHA-256 verification: {name}")
+        if digest(pending) != expected:
+            raise RuntimeError("Reassembled release input SHA-256 mismatch")
+        pending.replace(archive)
+    return archive
+
+
+def package_time_replay(package, stage):
+    output = stage / "timereplay-build"
+    replay = package / "TimeReplay"
+    scenario = replay / "scenario"
+    run("docker", "build", "--platform", "linux/amd64", "--output",
+        f"type=local,dest={output}", ROOT / "TimeReplay")
+    run(output / "TimeReplay.test.exe", cwd=scenario)
+    executable = replay / "TimeReplay.exe"
+    shutil.copyfile(output / executable.name, executable)
+    catalog = stage / "timereplay-catalog.json"
+    run(executable, "--inspect", scenario / "scenario.json", catalog)
+    result = json.loads(catalog.read_text(encoding="utf-8"))
+    if not result["ids"] or len(result["ids"]) != len(set(result["ids"])):
+        raise RuntimeError("Bundled Time Replay scenario is empty or contains duplicate IDs")
+    print(f"Time Replay parsed {len(result['ids'])} distinct events", flush=True)
 
 
 def image_id(tag):
@@ -107,6 +154,8 @@ def assemble(archive, source, stage, output):
     with tarfile.open(archive, "r:") as bundle:
         bundle.extractall(stage, filter="data")
     package = stage / PACKAGE
+    shutil.copytree(ROOT / "windows-release" / "package", package, dirs_exist_ok=True)
+    package_time_replay(package, stage)
     bin_dir = package / "bin"
     if (bin_dir / "AiSOC" / ".env").exists():
         raise RuntimeError("Base contains an installed .env")
@@ -175,16 +224,17 @@ def main():
     options = parser.parse_args()
     output = options.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
-    if options.base_package:
-        check_bundle(options.base_package)
+    archive = options.base_package
+    if archive:
+        check_bundle(archive)
     elif not options.check_only:
-        parser.error("--base-package is required")
+        archive = get_default_bundle(output / "inputs")
     stage = Path(tempfile.mkdtemp(prefix="aisoc-stage-", dir=output))
     source = prepare_source(stage)
     if options.check_only:
         print(f"Applicable patches verified against {BASE}: {source}")
     else:
-        assemble(options.base_package.resolve(), source, stage, output)
+        assemble(archive.resolve(), source, stage, output)
 
 
 if __name__ == "__main__":

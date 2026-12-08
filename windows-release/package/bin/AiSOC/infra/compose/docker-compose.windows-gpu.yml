@@ -1,0 +1,13 @@
+# Docker Desktop provides host.docker.internal and Windows runs portable Ollama.
+services:
+  ollama:
+    profiles: ["bundled"]
+  ollama-pull:
+    profiles: ["bundled"]
+  api:
+    environment:
+      AISOC_OLLAMA_URL: ${AISOC_LLM_API_BASE}
+  neo4j:
+    # Keep PID files out of the persistent container filesystem across restarts.
+    tmpfs:
+      - /var/lib/neo4j/run:uid=7474,gid=7474,mode=0755

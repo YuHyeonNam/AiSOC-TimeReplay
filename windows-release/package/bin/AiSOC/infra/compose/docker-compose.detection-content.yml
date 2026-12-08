@@ -1,0 +1,17 @@
+services:
+  web:
+    image: aisoc-local/web:v22.2.0-hunt-final
+  api:
+    image: aisoc-local/api:v22.2.0-search-r3
+  agents:
+    image: aisoc-local/agents:v22.2.0-copilot-r1
+  ingest-worker:
+    image: aisoc-local/ingest-worker:v22.2.0-final
+  fusion:
+    image: aisoc-local/fusion:v22.2.0-final
+  postgres:
+    image: aisoc-local/postgres:v22.2.0-final
+  clickhouse:
+    image: aisoc-local/clickhouse:v22.2.0-final
+  litellm:
+    image: aisoc-local/litellm:v22.2.0-final

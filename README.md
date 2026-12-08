@@ -15,6 +15,11 @@
 
 ---
 
+## AiSOC-TimeReplay Windows distribution
+
+이 저장소의 [Time Replay 소스](TimeReplay/)와 [Windows 배포 가이드](windows-release/README.md)를
+따라 AiSOC 및 Time Replay를 함께 빌드할 수 있다. 배포 시작점은 [Deploy-Windows.ps1](Deploy-Windows.ps1)이다.
+
 ## What AiSOC does
 
 Telemetry arrives from your security tools. AiSOC normalizes it, runs the 2966 executable rules of
